@@ -160,3 +160,11 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Python ML
+*.pt
+*.pth
+
+# SQLite
+*.db
+*.sqlite3
