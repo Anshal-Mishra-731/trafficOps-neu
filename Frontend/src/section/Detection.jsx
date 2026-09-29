@@ -10,14 +10,25 @@ export default function Detection() {
   const [videoFile, setVideoFile] = useState(null);
   const [status, setStatus] = useState("red");
   const [logs, setLogs] = useState([]);
+  const [sirenActive, setSirenActive] = useState(false);
+
   const socketRef = useRef(null);
   const noAmbulanceCount = useRef(0);
-  const [sirenActive, setSirenActive] = useState(false);
+  
+  // Ref locks to bypass React stale closures in high-frequency WS streams
+  const isMutedRef = useRef(false);
+  const sirenActiveRef = useRef(false);
 
   // Debouncing refs
   const lastAmbulanceDetectedLog = useRef(0);
   const lastAmbulanceGoneLog = useRef(0);
   const LOG_COOLDOWN = 5000;
+
+  // Sync ref with state
+  const updateSirenState = (active) => {
+    sirenActiveRef.current = active;
+    setSirenActive(active);
+  };
 
   // 1. Initial fetch from SQLite/Postgres via REST API
   useEffect(() => {
@@ -59,9 +70,12 @@ export default function Detection() {
             setStatus("green");
             noAmbulanceCount.current = 0;
 
-            if (!sirenService.isActive()) {
-              sirenService.startSiren();
-              setSirenActive(true);
+            // Only fire audio if the user hasn't explicitly clicked "Mute"
+            if (!isMutedRef.current) {
+              if (!sirenService.isActive()) {
+                sirenService.startSiren();
+              }
+              updateSirenState(true);
             }
 
             const now = Date.now();
@@ -77,13 +91,13 @@ export default function Detection() {
           } else {
             noAmbulanceCount.current += 1;
 
-            if (noAmbulanceCount.current >= 4 && status === "green") {
+            if (noAmbulanceCount.current >= 4) {
               setStatus("red");
 
               if (sirenService.isActive()) {
                 sirenService.stopSiren();
-                setSirenActive(false);
               }
+              updateSirenState(false);
 
               const now = Date.now();
               if (now - lastAmbulanceGoneLog.current > LOG_COOLDOWN) {
@@ -109,10 +123,25 @@ export default function Detection() {
     return () => {
       if (sirenService.isActive()) {
         sirenService.stopSiren();
-        setSirenActive(false);
       }
+      updateSirenState(false);
     };
-  }, [status]);
+  }, []);
+
+  // Direct toggle button handler
+  const handleToggleSiren = () => {
+    if (sirenActiveRef.current || sirenService.isActive()) {
+      // User wants to mute
+      sirenService.stopSiren();
+      isMutedRef.current = true; // Lock out incoming video frames from re-enabling audio
+      updateSirenState(false);
+    } else {
+      // User wants to test / unmute
+      isMutedRef.current = false;
+      sirenService.startSiren();
+      updateSirenState(true);
+    }
+  };
 
   return (
     <div className="font-sans bg-[#f8fafc] min-h-screen pb-8">
@@ -127,22 +156,14 @@ export default function Detection() {
           <div className="flex flex-col gap-3 min-w-[200px] w-full flex-1">
             <div className="font-semibold text-lg text-[#1e293b]">Controls</div>
             <button
-              className={`p-3 rounded-lg text-sm font-medium border transition-all duration-200 cursor-pointer ${
+              onClick={handleToggleSiren}
+              className={`p-3 rounded-lg text-sm font-semibold border transition-all duration-200 cursor-pointer shadow-sm ${
                 sirenActive
-                  ? "bg-[#f8fafc] text-[#475569] border-[#e2e8f0] hover:bg-[#f1f5f9]"
-                  : "bg-[#111827] text-white border-[#111827] hover:bg-[#374151] shadow-sm"
+                  ? "bg-red-50 text-red-700 border-red-200 hover:bg-red-100"
+                  : "bg-slate-900 text-white border-slate-900 hover:bg-slate-800"
               }`}
-              onClick={() => {
-                if (sirenService.isActive()) {
-                  sirenService.stopSiren();
-                  setSirenActive(false);
-                } else {
-                  sirenService.startSiren();
-                  setSirenActive(true);
-                }
-              }}
             >
-              {sirenActive ? "🔇 Stop Siren" : "🚨 Test Siren"}
+              {sirenActive ? "🔇 Mute Siren" : "🚨 Test Siren"}
             </button>
             <div className="text-xs text-[#64748b] leading-relaxed">
               {sirenActive && <span className="text-red-600 font-bold block mb-1">🚨 Siren Active</span>}
@@ -165,6 +186,7 @@ export default function Detection() {
                   onChange={(e) => {
                     const file = e.target.files[0];
                     if (file) {
+                      isMutedRef.current = false; // Reset mute lock for newly uploaded video
                       setVideoFile(URL.createObjectURL(file));
                     }
                   }}
