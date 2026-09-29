@@ -168,3 +168,5 @@ dmypy.json
 # SQLite
 *.db
 *.sqlite3
+
+CODE_TRANSCRIPT.txt

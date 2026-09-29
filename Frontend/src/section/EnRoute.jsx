@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MapContainer, TileLayer, Polyline, Marker, Popup, Tooltip, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css"
-import { sendEmergencySMS } from '../services/twilioService.js';
 import { sirenService } from "../services/sirenService";
 
 const DefaultIcon = L.icon({
@@ -265,41 +264,6 @@ export default function EnRoute() {
     setToasts(prev => prev.filter(toast => toast.id !== id));
   };
 
-  // Send emergency notifications
-  const sendHospitalAlert = async () => {
-    try {
-      const message = `🚨 EMERGENCY ALERT: Ambulance en route with patient ${patientInfo.name}. Condition: ${patientInfo.condition} (${patientInfo.severity}). ETA: ${patientInfo.eta}. Please prepare emergency team.`;
-      
-      // Send SMS to hospital
-      await sendEmergencySMS(message);
-      
-      // Show toast notification
-      addToast(
-        "Hospital Notified",
-        `Emergency team alerted about incoming patient: ${patientInfo.name}`,
-        'success'
-      );
-      
-      console.log("Hospital SMS sent:", message);
-    } catch (error) {
-      console.error("Failed to send hospital alert:", error);
-      addToast("Notification Error", "Failed to alert hospital", 'warning');
-    }
-  };
-
-  const sendPoliceAlert = async (signalNumber) => {
-    try {
-      const message = `🚨 TRAFFIC CONTROL: Emergency vehicle approaching Signal ${signalNumber}. Please prepare to clear traffic immediately. Critical patient transport in progress.`;
-      
-      // Send SMS to police/traffic control
-      await sendEmergencySMS(message);
-      
-      console.log(`Police SMS sent for Signal ${signalNumber}:`, message);
-    } catch (error) {
-      console.error(`Failed to send police alert for Signal ${signalNumber}:`, error);
-    }
-  };
-
   const activateSiren = (signalNumber) => {
     try {
       if (!sirenActive) {
@@ -345,7 +309,6 @@ export default function EnRoute() {
               
               // 🏥 SEND HOSPITAL ALERT when ambulance starts to hospital
               if (!notificationsSent.current.hospital) {
-                sendHospitalAlert();
                 notificationsSent.current.hospital = true;
               }
               
@@ -430,7 +393,6 @@ export default function EnRoute() {
                   const signalNumber = signalIdx + 1;
                   const phaseKey = currentPhase === "toPickup" ? "pickup" : "hospital";
                   if (!notificationsSent.current[`police_${phaseKey}_${signalNumber}`]) {
-                    sendPoliceAlert(signalNumber);
                     notificationsSent.current[`police_${phaseKey}_${signalNumber}`] = true;
                   }
                   
@@ -508,6 +470,28 @@ export default function EnRoute() {
       }
     };
   }, []);
+
+// Listen for the WebSocket trigger from the YOLO model
+  useEffect(() => {
+    const ws = new WebSocket("ws://localhost:8000/ws");
+    
+    ws.onopen = () => console.log("Map connected to Emergency Broadcast System");
+    
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        // If an ambulance is detected and the route hasn't started yet, trigger it!
+        if (data.ambulance_detected && phaseRef.current === "toPickup" && !showRouteB) {
+          console.log("🚨 YOLO DETECTED AMBULANCE - TRIGGERING OSRM ROUTE");
+          handleStartAmbulance();
+        }
+      } catch (err) {
+        console.error("Failed to parse broadcast:", err);
+      }
+    };
+
+    return () => ws.close();
+  }, [showRouteB]); // Re-bind if showRouteB changes so we don't re-trigger infinitely
 
   async function handleStartAmbulance() {
     if (showRouteB) return; // idempotent: do nothing if already started

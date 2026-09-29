@@ -1,11 +1,10 @@
-
 import { useState, useRef, useEffect } from "react";
 import VideoPlayer from "../component/VideoPlayer";
 import TrafficLight from "../component/TrafficLight";
 import SystemLog from "../component/SystemLog";
-import { sendEmergencySMS } from "../services/twilioService";
 import { sirenService } from "../services/sirenService";
-import "./Dashboard.css";
+
+const MAX_LOGS = 15;
 
 export default function Detection() {
   const [videoFile, setVideoFile] = useState(null);
@@ -13,77 +12,87 @@ export default function Detection() {
   const [logs, setLogs] = useState([]);
   const socketRef = useRef(null);
   const noAmbulanceCount = useRef(0);
-  const smsAlreadySent = useRef(false);
   const [sirenActive, setSirenActive] = useState(false);
-  
-  // Log debouncing
+
+  // Debouncing refs
   const lastAmbulanceDetectedLog = useRef(0);
   const lastAmbulanceGoneLog = useRef(0);
-  const LOG_COOLDOWN = 5000; // 5 seconds cooldown between same-type logs
+  const LOG_COOLDOWN = 5000;
 
-  // Initialize WebSocket
+  // 1. Initial fetch from SQLite/Postgres via REST API
+  useEffect(() => {
+    async function fetchHistoricalLogs() {
+      try {
+        const res = await fetch("http://localhost:8000/logs");
+        if (!res.ok) return;
+        const data = await res.json();
+        
+        const formatted = data.map((item) => ({
+          id: item.id,
+          time: new Date(item.timestamp).toLocaleTimeString(),
+          message: `${item.junction}: Ambulance detected. Signal prioritized to ${item.signal}`,
+        })).slice(0, MAX_LOGS);
+
+        setLogs(formatted);
+      } catch (err) {
+        console.error("Failed to load initial logs:", err);
+      }
+    }
+
+    fetchHistoricalLogs();
+  }, []);
+
+  // 2. Real-time updates via WebSocket
   useEffect(() => {
     if (!socketRef.current) {
       socketRef.current = new WebSocket("ws://localhost:8000/ws");
 
       socketRef.current.onopen = () => {
-        console.log("WebSocket connected");
+        console.log("WebSocket connected to TrafficOps");
       };
 
       socketRef.current.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          console.log("Received from backend:", data);
 
           if (data.ambulance_detected) {
-            // Ambulance detected - turn green and reset counter
             setStatus("green");
             noAmbulanceCount.current = 0;
-            
-            // Start siren if not already playing
+
             if (!sirenService.isActive()) {
               sirenService.startSiren();
               setSirenActive(true);
             }
-            
-            // Send SMS only once per ambulance detection session
-            if (!smsAlreadySent.current) {
-              smsAlreadySent.current = true;
-              handleSendEmergencySMS();
-            }
-            
-            // Debounce ambulance detected logs
+
             const now = Date.now();
             if (now - lastAmbulanceDetectedLog.current > LOG_COOLDOWN) {
-              setLogs((prev) => [
-                ...prev,
-                `${new Date().toLocaleTimeString()}: Ambulance detected! Siren activated.`,
-              ]);
+              const newEntry = {
+                id: now,
+                time: new Date().toLocaleTimeString(),
+                message: "Junction Alpha: Ambulance detected! Signal set to GREEN. Siren activated.",
+              };
+              setLogs((prev) => [newEntry, ...prev].slice(0, MAX_LOGS));
               lastAmbulanceDetectedLog.current = now;
             }
           } else {
-            // No ambulance - increment counter
             noAmbulanceCount.current += 1;
-            console.log(`No ambulance frame count: ${noAmbulanceCount.current}`);
-            
-            // Only turn red after 4 consecutive frames without ambulance
+
             if (noAmbulanceCount.current >= 4 && status === "green") {
               setStatus("red");
-              smsAlreadySent.current = false; // Reset SMS flag for next detection
-              
-              // Stop siren when ambulance is no longer detected
+
               if (sirenService.isActive()) {
                 sirenService.stopSiren();
                 setSirenActive(false);
               }
-              
-              // Debounce ambulance gone logs
+
               const now = Date.now();
               if (now - lastAmbulanceGoneLog.current > LOG_COOLDOWN) {
-                setLogs((prev) => [
-                  ...prev,
-                  `${new Date().toLocaleTimeString()}: No ambulance for 4 consecutive frames. Light turned RED. Siren stopped.`,
-                ]);
+                const newEntry = {
+                  id: now,
+                  time: new Date().toLocaleTimeString(),
+                  message: "Junction Alpha: Intersection cleared. Signal returned to RED.",
+                };
+                setLogs((prev) => [newEntry, ...prev].slice(0, MAX_LOGS));
                 lastAmbulanceGoneLog.current = now;
               }
             }
@@ -93,16 +102,10 @@ export default function Detection() {
         }
       };
 
-      socketRef.current.onerror = (err) => {
-        console.error("WebSocket error:", err);
-      };
-
-      socketRef.current.onclose = () => {
-        console.log("WebSocket closed");
-      };
+      socketRef.current.onerror = (err) => console.error("WebSocket error:", err);
+      socketRef.current.onclose = () => console.log("WebSocket closed");
     }
 
-    // Cleanup function
     return () => {
       if (sirenService.isActive()) {
         sirenService.stopSiren();
@@ -111,65 +114,24 @@ export default function Detection() {
     };
   }, [status]);
 
-  // Handle SMS sending
-  const handleSendEmergencySMS = async () => {
-    try {
-      const currentTime = new Date().toLocaleTimeString();
-      const location = "Traffic Junction XYZ"; // You can make this dynamic
-      const message = `🚨 EMERGENCY ALERT: Ambulance detected at ${location} at ${currentTime}. Traffic lights have been changed to green for priority passage.`;
-      
-      const result = await sendEmergencySMS(message);
-      
-      if (result.success) {
-        // Add logs for both police and hospital notifications
-        setLogs((prev) => [
-          ...prev,
-          `${currentTime}: SMS sent to Police - Emergency alert dispatched`,
-        ]);
-        
-        // Add a small delay between logs so they appear in sequence
-        setTimeout(() => {
-          setLogs((prev) => [
-            ...prev,
-            `${currentTime}: SMS sent to Hospital - Ambulance route notification`,
-          ]);
-        }, 500);
-      } else {
-        setLogs((prev) => [
-          ...prev,
-          `${currentTime}: Failed to send SMS to Police and Hospital`,
-        ]);
-      }
-    } catch (error) {
-      console.error('SMS sending error:', error);
-      setLogs((prev) => [
-        ...prev,
-        `${new Date().toLocaleTimeString()}: SMS service error`,
-      ]);
-    }
-  };
-
   return (
-    <div className="dashboard-root">
-      <main className="dashboard-main">
-        <section className="dashboard-panel dashboard-left">
-          <div className="dashboard-trafficlight">
+    <div className="font-sans bg-[#f8fafc] min-h-screen pb-8">
+      <main className="flex flex-col md:flex-row gap-6 pt-6 px-4 max-w-[1400px] mx-auto">
+        {/* Left Panel: Traffic Light & Controls */}
+        <section className="bg-white rounded-2xl shadow-sm p-6 flex flex-col sm:flex-row gap-6 border border-[#f1f5f9] flex-1 min-w-0">
+          <div className="flex flex-col items-center min-w-[140px] bg-[#f8fafc] rounded-xl p-4 border border-[#e2e8f0]">
             <TrafficLight status={status} />
-            <div className="trafficlight-label">Signal status</div>
+            <div className="text-sm text-[#64748b] mt-2 font-medium">Signal status</div>
           </div>
-          <div className="dashboard-controls">
-            <div className="controls-title">Controls</div>
-            <button 
-              className="controls-btn detected" 
-              onClick={() => {
-                smsAlreadySent.current = false;
-                handleSendEmergencySMS();
-              }}
-            >
-              Test SMS Alert
-            </button>
-            <button 
-              className={`controls-btn ${sirenActive ? 'passed' : 'detected'}`}
+
+          <div className="flex flex-col gap-3 min-w-[200px] w-full flex-1">
+            <div className="font-semibold text-lg text-[#1e293b]">Controls</div>
+            <button
+              className={`p-3 rounded-lg text-sm font-medium border transition-all duration-200 cursor-pointer ${
+                sirenActive
+                  ? "bg-[#f8fafc] text-[#475569] border-[#e2e8f0] hover:bg-[#f1f5f9]"
+                  : "bg-[#111827] text-white border-[#111827] hover:bg-[#374151] shadow-sm"
+              }`}
               onClick={() => {
                 if (sirenService.isActive()) {
                   sirenService.stopSiren();
@@ -180,19 +142,21 @@ export default function Detection() {
                 }
               }}
             >
-              {sirenActive ? '🔇 Stop Siren' : '🚨 Test Siren'}
+              {sirenActive ? "🔇 Stop Siren" : "🚨 Test Siren"}
             </button>
-            <div className="controls-desc">
-              {sirenActive && <span style={{color: 'red'}}>🚨 Siren Active </span>}
-              Upload a video to start automatic ambulance detection via WebSocket connection.
+            <div className="text-xs text-[#64748b] leading-relaxed">
+              {sirenActive && <span className="text-red-600 font-bold block mb-1">🚨 Siren Active</span>}
+              Upload a video to simulate CCTV detection and trigger route preemption.
             </div>
           </div>
         </section>
-        <section className="dashboard-panel dashboard-right">
-          <div className="dashboard-cctv-header">
-            <span>CCTV Feed</span>
+
+        {/* Right Panel: CCTV Feed */}
+        <section className="bg-white rounded-2xl shadow-sm p-6 flex flex-col border border-[#f1f5f9] flex-[2] min-w-0">
+          <div className="flex items-center justify-between mb-4 font-semibold text-lg text-[#1e293b]">
+            <span>CCTV Feed (Junction Alpha)</span>
             <div>
-              <label className="cctv-btn">
+              <label className="bg-[#f8fafc] border border-[#e2e8f0] rounded-lg px-4 py-2 text-sm font-medium cursor-pointer text-[#475569] hover:bg-[#f1f5f9] transition-all inline-block">
                 Upload Video
                 <input
                   type="file"
@@ -202,14 +166,14 @@ export default function Detection() {
                     const file = e.target.files[0];
                     if (file) {
                       setVideoFile(URL.createObjectURL(file));
-                      console.log("Video selected:", file.name);
                     }
                   }}
                 />
               </label>
             </div>
           </div>
-          <div className="dashboard-cctv-feed">
+
+          <div className="bg-[#1a1a1a] rounded-xl w-full max-w-[520px] aspect-video min-h-[140px] flex items-center justify-center text-sm text-[#6b7280] border-2 border-[#374151] overflow-hidden self-center">
             {videoFile ? (
               <VideoPlayer videoFile={videoFile} socket={socketRef.current} />
             ) : (
@@ -218,8 +182,10 @@ export default function Detection() {
           </div>
         </section>
       </main>
-      <section className="dashboard-events">
-        <div className="events-title">System Events</div>
+
+      {/* Events Log */}
+      <section className="mt-6 mx-4 max-w-[1400px] md:mx-auto bg-white rounded-2xl shadow-sm p-6 border border-[#f1f5f9]">
+        <div className="font-semibold text-lg text-[#1e293b] mb-4">System Audit Log (Last 15 Incidents)</div>
         <SystemLog logs={logs} />
       </section>
     </div>
